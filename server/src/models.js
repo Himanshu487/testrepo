@@ -13,6 +13,17 @@ export const User = model('User', new Schema({
   lastLoginAt: Date
 }, { timestamps }))
 
+export const AuthSession = model('AuthSession', new Schema({
+  user: ref('User'), tokenHash: { type: String, required: true, unique: true, index: true },
+  expiresAt: { type: Date, required: true, index: { expires: 0 } }
+}, { timestamps }))
+
+export const Notification = model('Notification', new Schema({
+  user: ref('User'), title: { type: String, required: true }, message: { type: String, default: '' },
+  category: { type: String, default: 'GENERAL' }, resourcePath: String, readAt: Date
+}, { timestamps }))
+Notification.schema.index({ user: 1, readAt: 1, createdAt: -1 })
+
 export const Employee = model('Employee', new Schema({
   user: ref('User'), employeeCode: { type: String, required: true, unique: true, index: true },
   firstName: { type: String, required: true }, lastName: { type: String, required: true },
@@ -62,6 +73,7 @@ LeaveRequest.schema.index({ employee: 1, startDate: 1, endDate: 1 })
 
 export const DocumentRecord = model('DocumentRecord', new Schema({
   employee: ref('Employee'), category: { type: String, enum: ['KYC', 'PAYSLIP', 'TAX', 'CONTRACT', 'LETTER'], required: true }, documentType: String, fileUrl: String, storageKey: String,
+  fileName: String, mimeType: String, fileContent: { type: Buffer, select: false },
   verificationStatus: { type: String, enum: ['PENDING', 'VERIFIED', 'REJECTED'], default: 'PENDING', index: true }, verifiedBy: ref('User', false), rejectionReason: String
 }, { timestamps }))
 
