@@ -9,7 +9,7 @@ const sections = [
   { label: 'Services', items: [['travel', 'Travel & expenses', Plane], ['documents', 'Documents & letters', ShieldCheck], ['support', 'Employee support', CircleHelp], ['organization', 'Organisation chart', Users]] }
 ]
 const labels = Object.fromEntries(sections.flatMap(s => s.items.map(([id, name]) => [id, name])))
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'https://testrepo-4cl6.onrender.com').replace(/\/$/, '')
 const apiUrl = path => `${API_BASE_URL}/api${path}`
 
 async function api(path, token, options = {}) {

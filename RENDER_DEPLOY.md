@@ -18,7 +18,7 @@ In the API service's **Environment** page, add:
 | `MONGODB_URI` | Your MongoDB Atlas application connection string |
 | `MONGODB_DB` | `tia_people` |
 | `REQUIRE_MONGODB` | `true` |
-| `CLIENT_ORIGIN` | The frontend's Render URL, for example `https://tia-people-ui.onrender.com` |
+| `CLIENT_ORIGIN` | The frontend URL, for example `https://keen-biscochitos-f918e1.netlify.app` |
 
 Render supplies `PORT` automatically. Don't set `MONGODB_URI` on the static site. Add the API service's outbound IP ranges from its **Connect → Outbound** panel to your Atlas IP access list.
 

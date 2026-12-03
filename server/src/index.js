@@ -10,7 +10,8 @@ const app = express()
 let databaseReady = false
 const configuredOrigins = (process.env.CLIENT_ORIGIN || '').split(',').map(origin => origin.trim()).filter(Boolean)
 const localOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173']
-app.use(cors({ origin: [...new Set([...localOrigins, ...configuredOrigins])] }))
+const deployedOrigins = ['https://keen-biscochitos-f918e1.netlify.app']
+app.use(cors({ origin: [...new Set([...localOrigins, ...deployedOrigins, ...configuredOrigins])] }))
 app.use(express.json({ limit: '6mb' }))
 
 const employee = { id: 'EMP-1042', name: 'Aarav Mehta', role: 'Product Designer', department: 'Digital Experience', manager: 'Priya Shah', location: 'Bengaluru', status: 'Active' }
