@@ -3,6 +3,6 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "scripts": { "dev": "node --watch src/index.js", "start": "node src/index.js", "seed": "node src/seed.js", "set-role": "node src/set-role.js" },
+  "scripts": { "dev": "node --watch src/index.js", "start": "node src/index.js", "seed": "node src/seed.js", "set-role": "node src/set-role.js", "set-manager": "node src/set-manager.js" },
   "dependencies": { "cors": "^2.8.5", "dotenv": "^16.4.7", "express": "^4.21.2", "mongoose": "^8.8.4" }
 }

@@ -46,6 +46,10 @@ function makeEmployeeCode() {
   return `EMP-${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`
 }
 
+function isTangentiaEmail(email) {
+  return /^\S+@tangentia\.com$/i.test(email)
+}
+
 async function startSession(user, res, status = 200) {
   const token = createSessionToken()
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
@@ -60,15 +64,18 @@ app.post('/api/auth/signup', async (req, res) => {
   const lastName = typeof req.body.lastName === 'string' ? req.body.lastName.trim() : ''
   const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : ''
   const password = typeof req.body.password === 'string' ? req.body.password : ''
-  if (!firstName || !lastName || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8) {
-    return res.status(400).json({ error: 'Enter your first and last name, a valid email, and a password of at least 8 characters.' })
+  if (!firstName || !lastName || !isTangentiaEmail(email) || password.length < 8) {
+    return res.status(400).json({ error: 'Use your @tangentia.com work email, enter your first and last name, and choose a password of at least 8 characters.' })
   }
   try {
     if (await User.exists({ email })) return res.status(409).json({ error: 'An account with this email already exists.' })
     const user = await User.create({ email, passwordHash: await hashPassword(password), role: 'EMPLOYEE' })
     let person
     try {
-      person = await Employee.create({ user: user._id, employeeCode: makeEmployeeCode(), firstName, lastName, email, designation: 'Employee', department: 'General', lifecycleStatus: 'ACTIVE' })
+      const managerEmail = String(process.env.DEFAULT_MANAGER_EMAIL || 'manager@tangentia.com').trim().toLowerCase()
+      const managerUser = email === managerEmail ? null : await User.findOne({ email: managerEmail, role: 'MANAGER', status: 'ACTIVE' }).select('_id').lean()
+      const manager = managerUser && await Employee.findOne({ user: managerUser._id }).select('_id ancestors').lean()
+      person = await Employee.create({ user: user._id, employeeCode: makeEmployeeCode(), firstName, lastName, email, designation: 'Employee', department: 'General', lifecycleStatus: 'ACTIVE', manager: manager?._id || null, ancestors: manager ? [...(manager.ancestors || []), manager._id] : [] })
     } catch (error) {
       await User.deleteOne({ _id: user._id })
       throw error
@@ -95,6 +102,7 @@ app.post('/api/auth/login', async (req, res) => {
   if (!databaseReady) return res.status(503).json({ error: 'Sign in requires an active MongoDB connection.' })
   const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : ''
   const password = typeof req.body.password === 'string' ? req.body.password : ''
+  if (!isTangentiaEmail(email)) return res.status(400).json({ error: 'Sign in with your @tangentia.com work email.' })
   const user = await User.findOne({ email }).select('+passwordHash')
   let passwordMatches = user ? await verifyPassword(password, user.passwordHash) : false
   if (user?.passwordHash === 'development-only-change-me' && password === 'development-only-change-me') {
@@ -154,6 +162,14 @@ async function notifyManagers(title, message, resourcePath) {
   const managers = await User.find({ role: { $in: ['MANAGER', 'HR_ADMIN'] }, status: 'ACTIVE' }).select('_id').lean()
   if (managers.length) await Notification.insertMany(managers.map(manager => ({ user: manager._id, title, message, category: 'APPROVAL', resourcePath })))
 }
+async function managedEmployeeIds(user) {
+  const manager = await Employee.findOne({ user: user._id }).select('_id').lean()
+  if (!manager) return []
+  return Employee.find({ $or: [{ manager: manager._id }, { ancestors: manager._id }] }).distinct('_id')
+}
+function scopeEmployees(filter, ids) {
+  return ids ? { ...filter, employee: { $in: ids } } : filter
+}
 
 app.get('/api/notifications', async (req, res) => {
   const items = await Notification.find({ user: req.authUser._id }).sort({ createdAt: -1 }).limit(50).lean()
@@ -171,7 +187,8 @@ app.post('/api/notifications/read-all', async (req, res) => {
 
 app.get('/api/documents/:id/download', async (req, res) => {
   const person = await currentEmployee(req)
-  const item = person && await DocumentRecord.findOne({ _id: req.params.id, employee: person._id }).select('+fileContent')
+  const filter = req.authUser.role === 'HR_ADMIN' ? { _id: req.params.id } : { _id: req.params.id, employee: person?._id }
+  const item = await DocumentRecord.findOne(filter).select('+fileContent')
   if (!item?.fileContent) return res.status(404).json({ error: 'Uploaded file not found.' })
   res.type(item.mimeType || 'application/octet-stream')
   res.attachment(item.fileName || 'document')
@@ -258,14 +275,139 @@ app.get('/api/leave/balances', async (req, res) => {
 
 app.get('/api/admin/summary', async (req, res) => {
   if (!roleIsAdmin(req.authUser)) return res.status(403).json({ error: 'Manager or HR administrator access is required.' })
-  const [headcount, presentToday, pendingApprovals, departments] = await Promise.all([
+  const [headcount, presentToday, leaveApprovals, attendanceApprovals, travelApprovals, documentApprovals, expenseApprovals, communityApprovals, goalApprovals, departments] = await Promise.all([
     Employee.countDocuments({ lifecycleStatus: 'ACTIVE' }),
     AttendanceLog.countDocuments({ workDate: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) }, clockIn: { $exists: true } }),
-    LeaveRequest.countDocuments({ status: 'PENDING' }), Employee.distinct('department')
+    LeaveRequest.countDocuments({ status: 'PENDING' }),
+    RegularizationRequest.countDocuments({ status: 'PENDING' }),
+    TravelRequest.countDocuments({ status: 'PENDING' }),
+    DocumentRecord.countDocuments({ verificationStatus: 'PENDING' }),
+    ExpenseReport.countDocuments({ status: 'SUBMITTED' }),
+    InitiativeParticipant.countDocuments({ verificationStatus: 'PENDING' }),
+    Goal.countDocuments({ managerApprovalStatus: 'PENDING' }),
+    Employee.distinct('department')
   ])
-  const totalPolicies = await Policy.countDocuments({ isActive: true, isMandatory: true })
-  const signedPolicies = await PolicyAcknowledgment.countDocuments()
-  res.json({ headcount, presentToday, pendingApprovals, policyCompliance: totalPolicies ? Math.round(signedPolicies / totalPolicies * 100) : 0, departments: departments.length })
+  const pendingApprovals = leaveApprovals + attendanceApprovals + travelApprovals + documentApprovals + expenseApprovals + communityApprovals + goalApprovals
+  const [totalPolicies, activeEmployees, signedPolicies] = await Promise.all([
+    Policy.countDocuments({ isActive: true, isMandatory: true }),
+    Employee.countDocuments({ lifecycleStatus: 'ACTIVE' }),
+    PolicyAcknowledgment.countDocuments({ policy: { $in: await Policy.find({ isActive: true, isMandatory: true }).distinct('_id') } })
+  ])
+  const expectedAcknowledgments = totalPolicies * activeEmployees
+  res.json({ headcount, presentToday, pendingApprovals, policyCompliance: expectedAcknowledgments ? Math.min(100, Math.round(signedPolicies / expectedAcknowledgments * 100)) : 100, departments: departments.length })
+})
+
+app.get('/api/admin/policies', async (req, res) => {
+  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  res.json(await Policy.find().sort({ isActive: -1, effectiveDate: -1, createdAt: -1 }).lean())
+})
+
+app.post('/api/admin/policies', async (req, res) => {
+  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  const title = String(req.body.title || '').trim().slice(0, 140)
+  const version = String(req.body.version || '').trim().slice(0, 40)
+  const effectiveDate = req.body.effectiveDate ? new Date(req.body.effectiveDate) : new Date()
+  const fileData = typeof req.body.fileData === 'string' ? req.body.fileData : ''
+  const mimeType = String(req.body.mimeType || '').toLowerCase()
+  let fileContent
+  let fileName
+  if (!title || !version || Number.isNaN(effectiveDate.valueOf())) return res.status(400).json({ error: 'Enter a policy title, version, and valid effective date.' })
+  if (fileData) {
+    if (!['application/pdf', 'image/png', 'image/jpeg', 'text/plain'].includes(mimeType)) return res.status(400).json({ error: 'Upload a PDF, PNG, JPG, or plain text policy document.' })
+    if (fileData.length > 4_200_000) return res.status(413).json({ error: 'Policy documents must be 3 MB or smaller.' })
+    fileContent = Buffer.from(fileData, 'base64')
+    if (!fileContent.length || fileContent.length > 3 * 1024 * 1024) return res.status(413).json({ error: 'Policy documents must be 3 MB or smaller.' })
+    fileName = String(req.body.fileName || `${title}.pdf`).replace(/[\\/\r\n]/g, '_').slice(0, 160)
+  }
+  const policy = await Policy.create({ title, version, effectiveDate, isMandatory: req.body.isMandatory !== false, isActive: true, audience: ['EMPLOYEE', 'MANAGER', 'HR_ADMIN'], fileName, mimeType: fileContent ? mimeType : undefined, fileContent })
+  const recipients = await Employee.find({ lifecycleStatus: 'ACTIVE' }).select('user').lean()
+  if (recipients.length) await Notification.insertMany(recipients.map(person => ({ user: person.user, title: 'New company policy', message: `${policy.title} (version ${policy.version}) is available in your portal.`, category: 'POLICY', resourcePath: '/policies' })))
+  await AuditLog.create({ actor: req.authUser._id, action: 'POLICY_CREATED', resourceType: 'Policy', resourceId: policy._id, payload: { version, isMandatory: policy.isMandatory }, ipAddress: req.ip })
+  const policyResponse = policy.toObject()
+  delete policyResponse.fileContent
+  res.status(201).json(policyResponse)
+})
+
+app.patch('/api/admin/policies/:id', async (req, res) => {
+  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  const isActive = req.body.action === 'restore' ? true : req.body.action === 'remove' ? false : null
+  if (isActive === null) return res.status(400).json({ error: 'Choose remove or restore.' })
+  const policy = await Policy.findByIdAndUpdate(req.params.id, { $set: { isActive } }, { new: true, runValidators: true })
+  if (!policy) return res.status(404).json({ error: 'Policy not found.' })
+  await AuditLog.create({ actor: req.authUser._id, action: isActive ? 'POLICY_RESTORED' : 'POLICY_REMOVED', resourceType: 'Policy', resourceId: policy._id, ipAddress: req.ip })
+  const recipients = await Employee.find({ lifecycleStatus: 'ACTIVE' }).select('user').lean()
+  if (recipients.length) await Notification.insertMany(recipients.map(person => ({ user: person.user, title: isActive ? 'Policy restored' : 'Policy removed', message: `${policy.title} (version ${policy.version}) ${isActive ? 'is available' : 'has been removed'} in your portal.`, category: 'POLICY', resourcePath: '/policies' })))
+  res.json(policy)
+})
+
+app.get('/api/policies/:id/download', async (req, res) => {
+  const filter = req.authUser.role === 'HR_ADMIN' ? { _id: req.params.id } : { _id: req.params.id, isActive: true }
+  const policy = await Policy.findOne(filter).select('+fileContent')
+  if (!policy?.fileContent) return res.status(404).json({ error: 'Policy file not found.' })
+  if (policy.audience?.length && !policy.audience.includes(req.authUser.role)) return res.status(403).json({ error: 'This policy is not available for your role.' })
+  res.type(policy.mimeType || 'application/octet-stream')
+  res.attachment(policy.fileName || 'policy-document')
+  res.send(policy.fileContent)
+})
+
+// HR-only workforce views expose employee records and activity across the company.
+app.get('/api/admin/employees', async (req, res) => {
+  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  const people = await Employee.find().sort({ firstName: 1, lastName: 1 }).lean()
+  const userIds = people.map(person => person.user)
+  const users = await User.find({ _id: { $in: userIds } }).select('email role status lastLoginAt').lean()
+  const userById = new Map(users.map(user => [String(user._id), user]))
+  const employeeIds = people.map(person => person._id)
+  const [leaveRequests, documents, attendance] = await Promise.all([
+    LeaveRequest.find({ employee: { $in: employeeIds }, status: 'PENDING' }).select('employee').lean(),
+    DocumentRecord.find({ employee: { $in: employeeIds }, verificationStatus: 'PENDING' }).select('employee').lean(),
+    AttendanceLog.find({ employee: { $in: employeeIds }, workDate: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) }, clockIn: { $exists: true } }).select('employee').lean()
+  ])
+  const countByEmployee = records => records.reduce((counts, record) => counts.set(String(record.employee), (counts.get(String(record.employee)) || 0) + 1), new Map())
+  const pendingLeaveByEmployee = countByEmployee(leaveRequests)
+  const pendingDocumentsByEmployee = countByEmployee(documents)
+  const presentByEmployee = countByEmployee(attendance)
+  res.json(people.map(person => ({
+    ...person,
+    account: userById.get(String(person.user)) || null,
+    pendingLeave: pendingLeaveByEmployee.get(String(person._id)) || 0,
+    pendingDocuments: pendingDocumentsByEmployee.get(String(person._id)) || 0,
+    presentToday: Boolean(presentByEmployee.get(String(person._id)))
+  })))
+})
+
+app.get('/api/admin/employees/search', async (req, res) => {
+  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  const search = String(req.query.q || '').trim()
+  if (search.length < 2) return res.json([])
+  const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const matcher = new RegExp(escaped, 'i')
+  const people = await Employee.find({ $or: [{ firstName: matcher }, { lastName: matcher }, { email: matcher }, { employeeCode: matcher }, { department: matcher }] })
+    .sort({ firstName: 1, lastName: 1 }).limit(15).select('firstName lastName email employeeCode designation department branch lifecycleStatus').lean()
+  res.json(people)
+})
+
+app.get('/api/admin/employees/:id/activity', async (req, res) => {
+  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  const person = await Employee.findById(req.params.id).lean()
+  if (!person) return res.status(404).json({ error: 'Employee not found.' })
+  const [leaveBalances, leaveRequests, attendance, documents, travelRequests, expenses, goals, policies, participations, wallet, donations, recognitions, auditEntries, user] = await Promise.all([
+    LeaveBalance.find({ employee: person._id, fiscalYear: new Date().getFullYear() }).lean(),
+    LeaveRequest.find({ employee: person._id }).sort({ createdAt: -1 }).limit(100).lean(),
+    AttendanceLog.find({ employee: person._id }).sort({ workDate: -1 }).limit(90).lean(),
+    DocumentRecord.find({ employee: person._id }).sort({ createdAt: -1 }).lean(),
+    TravelRequest.find({ employee: person._id }).sort({ createdAt: -1 }).lean(),
+    ExpenseReport.find({ employee: person._id }).sort({ createdAt: -1 }).lean(),
+    Goal.find({ employee: person._id }).sort({ createdAt: -1 }).lean(),
+    PolicyAcknowledgment.find({ employee: person._id }).populate('policy', 'title version').sort({ signedAt: -1 }).lean(),
+    InitiativeParticipant.find({ employee: person._id }).populate('initiative', 'title category').sort({ createdAt: -1 }).lean(),
+    RewardWallet.findOne({ employee: person._id }).lean(),
+    CampaignDonation.find({ donorEmployee: person._id }).populate('campaign', 'title').sort({ createdAt: -1 }).lean(),
+    Recognition.find({ $or: [{ recipient: person._id }, { sender: person._id }] }).populate('recipient', 'firstName lastName').populate('sender', 'firstName lastName').populate('award', 'title').sort({ awardedAt: -1 }).lean(),
+    AuditLog.find({ actor: person.user }).sort({ createdAt: -1 }).limit(100).lean(),
+    User.findById(person.user).select('email role status lastLoginAt').lean()
+  ])
+  res.json({ employee: person, account: user, leaveBalances, leaveRequests, attendance, documents, travelRequests, expenses, goals, policies, participations, wallet, donations, recognitions, auditEntries })
 })
 
 app.get('/api/organization/tree', async (req, res) => {
@@ -280,13 +422,42 @@ app.get('/api/organization/tree', async (req, res) => {
   res.json({ name: 'Organization', title: 'People & teams', children: roots })
 })
 
+app.get('/api/manager/team', async (req, res) => {
+  if (req.authUser.role !== 'MANAGER') return res.status(403).json({ error: 'Manager access is required.' })
+  const employeeIds = await managedEmployeeIds(req.authUser)
+  const people = await Employee.find({ _id: { $in: employeeIds } }).sort({ firstName: 1, lastName: 1 }).lean()
+  const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
+  const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1)
+  const [onLeaveToday, presentToday] = await Promise.all([
+    LeaveRequest.find({ employee: { $in: employeeIds }, status: 'APPROVED', startDate: { $lt: dayEnd }, endDate: { $gte: dayStart } }).populate('employee', 'firstName lastName email employeeCode department designation').sort({ startDate: 1 }).lean(),
+    AttendanceLog.find({ employee: { $in: employeeIds }, workDate: dayStart, clockIn: { $exists: true } }).distinct('employee')
+  ])
+  const present = new Set(presentToday.map(String))
+  res.json({ employees: people.map(person => ({ ...person, presentToday: present.has(String(person._id)) })), onLeaveToday })
+})
+
 app.get('/api/approvals', async (req, res) => {
   if (!roleIsAdmin(req.authUser)) return res.status(403).json({ error: 'Manager or HR administrator access is required.' })
-  const [leave, corrections] = await Promise.all([
-    LeaveRequest.find({ status: 'PENDING' }).populate('employee', 'firstName lastName email employeeCode').sort({ createdAt: 1 }).lean(),
-    RegularizationRequest.find({ status: 'PENDING' }).populate('employee', 'firstName lastName email employeeCode').populate('attendanceLog', 'workDate').sort({ createdAt: 1 }).lean()
+  const teamIds = req.authUser.role === 'MANAGER' ? await managedEmployeeIds(req.authUser) : null
+  const filter = query => scopeEmployees(query, teamIds)
+  const [leave, corrections, travel, documents, expenses, community, goals] = await Promise.all([
+    LeaveRequest.find(filter({ status: 'PENDING' })).populate('employee', 'firstName lastName email employeeCode').sort({ createdAt: 1 }).lean(),
+    RegularizationRequest.find(filter({ status: 'PENDING' })).populate('employee', 'firstName lastName email employeeCode').populate('attendanceLog', 'workDate').sort({ createdAt: 1 }).lean(),
+    TravelRequest.find(filter({ status: 'PENDING' })).populate('employee', 'firstName lastName email employeeCode').sort({ createdAt: 1 }).lean(),
+    DocumentRecord.find(filter({ verificationStatus: 'PENDING' })).populate('employee', 'firstName lastName email employeeCode').sort({ createdAt: 1 }).lean(),
+    ExpenseReport.find(filter({ status: 'SUBMITTED' })).populate('employee', 'firstName lastName email employeeCode').sort({ createdAt: 1 }).lean(),
+    InitiativeParticipant.find(filter({ verificationStatus: 'PENDING' })).populate('employee', 'firstName lastName email employeeCode').populate('initiative', 'title').sort({ createdAt: 1 }).lean(),
+    Goal.find(filter({ managerApprovalStatus: 'PENDING' })).populate('employee', 'firstName lastName email employeeCode').sort({ createdAt: 1 }).lean()
   ])
-  res.json([...leave.map(item => ({ ...item, kind: 'leave' })), ...corrections.map(item => ({ ...item, kind: 'attendance' }))])
+  res.json([
+    ...leave.map(item => ({ ...item, kind: 'leave' })),
+    ...corrections.map(item => ({ ...item, kind: 'attendance' })),
+    ...travel.map(item => ({ ...item, kind: 'travel' })),
+    ...documents.map(item => ({ ...item, kind: 'document' })),
+    ...expenses.map(item => ({ ...item, kind: 'expense' })),
+    ...community.map(item => ({ ...item, kind: 'community' })),
+    ...goals.map(item => ({ ...item, kind: 'goal' }))
+  ].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)))
 })
 
 app.patch('/api/approvals/:id', async (req, res) => {
@@ -294,7 +465,9 @@ app.patch('/api/approvals/:id', async (req, res) => {
   const status = req.body.action === 'approve' ? 'APPROVED' : req.body.action === 'reject' ? 'REJECTED' : null
   if (!status) return res.status(400).json({ error: 'Choose approve or reject.' })
   const approver = await currentEmployee(req)
-  const leaveRequest = await LeaveRequest.findOne({ _id: req.params.id, status: 'PENDING' })
+  const teamIds = req.authUser.role === 'MANAGER' ? await managedEmployeeIds(req.authUser) : null
+  const filter = query => scopeEmployees(query, teamIds)
+  const leaveRequest = await LeaveRequest.findOne(filter({ _id: req.params.id, status: 'PENDING' }))
   let item = null
   if (leaveRequest) {
     if (status === 'APPROVED' && leaveRequest.leaveType !== 'LOP') {
@@ -303,14 +476,25 @@ app.patch('/api/approvals/:id', async (req, res) => {
       balance.usedDays += leaveRequest.totalDays
       await balance.save()
     }
-    item = await LeaveRequest.findOneAndUpdate({ _id: leaveRequest._id, status: 'PENDING' }, { $set: { status, approvedBy: approver?._id, resolvedAt: new Date() } }, { new: true })
+    item = await LeaveRequest.findOneAndUpdate(filter({ _id: leaveRequest._id, status: 'PENDING' }), { $set: { status, approvedBy: approver?._id, resolvedAt: new Date() } }, { new: true })
   }
   let resourceType = 'LeaveRequest'
-  if (!item) { item = await RegularizationRequest.findOneAndUpdate({ _id: req.params.id, status: 'PENDING' }, { $set: { status, approver: approver?._id, resolvedAt: new Date() } }, { new: true }); resourceType = 'RegularizationRequest' }
+  if (!item) { item = await RegularizationRequest.findOneAndUpdate(filter({ _id: req.params.id, status: 'PENDING' }), { $set: { status, approver: approver?._id, resolvedAt: new Date() } }, { new: true }); resourceType = 'RegularizationRequest' }
+  if (!item) { item = await TravelRequest.findOneAndUpdate(filter({ _id: req.params.id, status: 'PENDING' }), { $set: { status: status === 'APPROVED' ? 'MANAGER_APPROVED' : 'REJECTED', approver: approver?._id } }, { new: true }); resourceType = 'TravelRequest' }
+  if (!item) { item = await DocumentRecord.findOneAndUpdate(filter({ _id: req.params.id, verificationStatus: 'PENDING' }), { $set: { verificationStatus: status === 'APPROVED' ? 'VERIFIED' : 'REJECTED', verifiedBy: req.authUser._id, ...(status === 'REJECTED' ? { rejectionReason: String(req.body.reason || 'Please contact HR for details.').slice(0, 500) } : { rejectionReason: '' }) } }, { new: true }); resourceType = 'DocumentRecord' }
+  if (!item) { item = await ExpenseReport.findOneAndUpdate(filter({ _id: req.params.id, status: 'SUBMITTED' }), { $set: { status: status === 'APPROVED' ? 'APPROVED' : 'REJECTED', financeApprovedAt: status === 'APPROVED' ? new Date() : undefined } }, { new: true }); resourceType = 'ExpenseReport' }
+  if (!item) { item = await InitiativeParticipant.findOneAndUpdate(filter({ _id: req.params.id, verificationStatus: 'PENDING' }), { $set: { verificationStatus: status === 'APPROVED' ? 'VERIFIED' : 'REJECTED', verifiedBy: req.authUser._id } }, { new: true }); resourceType = 'InitiativeParticipant' }
+  if (!item) { item = await Goal.findOneAndUpdate(filter({ _id: req.params.id, managerApprovalStatus: 'PENDING' }), { $set: { managerApprovalStatus: status === 'APPROVED' ? 'APPROVED' : 'CHANGES_REQUESTED' } }, { new: true }); resourceType = 'Goal' }
   if (!item) return res.status(404).json({ error: 'Pending request not found.' })
   await AuditLog.create({ actor: req.authUser._id, action: `${resourceType.toUpperCase()}_${status}`, resourceType, resourceId: item._id, ipAddress: req.ip })
   const owner = await Employee.findById(item.employee).select('user').lean()
-  if (owner) await notifyUser(owner.user, `Request ${status.toLowerCase()}`, 'A manager has reviewed your request.', 'REQUEST', '/requests')
+  if (owner) {
+    const destination = ['DocumentRecord'].includes(resourceType) ? '/documents' : ['TravelRequest', 'ExpenseReport'].includes(resourceType) ? '/travel' : resourceType === 'InitiativeParticipant' ? '/community' : resourceType === 'Goal' ? '/performance' : '/requests'
+    const itemName = resourceType === 'DocumentRecord' ? (item.fileName || item.documentType || 'your document') : resourceType === 'TravelRequest' ? `Travel to ${item.destination}` : resourceType === 'ExpenseReport' ? 'Your expense report' : resourceType === 'InitiativeParticipant' ? 'Your volunteer hours' : resourceType === 'Goal' ? `Goal: ${item.title}` : 'Your request'
+    const result = resourceType === 'Goal' ? (status === 'APPROVED' ? 'approved' : 'returned for changes') : ['DocumentRecord', 'InitiativeParticipant'].includes(resourceType) && status === 'APPROVED' ? 'verified' : status.toLowerCase()
+    const reviewer = req.authUser.role === 'MANAGER' ? 'Your manager' : 'HR'
+    await notifyUser(owner.user, `${itemName} ${result}`, `${reviewer} has reviewed ${itemName}.`, ['DocumentRecord'].includes(resourceType) ? 'DOCUMENT' : 'REQUEST', destination)
+  }
   res.json(item)
 })
 
@@ -425,7 +609,9 @@ app.post('/api/workspace/:module', async (req, res) => {
   if (module === 'performance') {
     const { title, description = '', targetMetric = '', weightagePercent = 0 } = req.body
     if (!title?.trim() || Number(weightagePercent) < 0 || Number(weightagePercent) > 100) return res.status(400).json({ error: 'Enter a goal title and weight between 0 and 100.' })
-    return res.status(201).json(await Goal.create({ employee: person._id, fiscalYear: new Date().getFullYear(), title: title.trim(), description, targetMetric, weightagePercent: Number(weightagePercent) }))
+    const goal = await Goal.create({ employee: person._id, fiscalYear: new Date().getFullYear(), title: title.trim(), description, targetMetric, weightagePercent: Number(weightagePercent) })
+    await notifyManagers('Employee goal needs approval', `${person.firstName} ${person.lastName} submitted “${goal.title}” for review.`, '/approvals')
+    return res.status(201).json(goal)
   }
   if (module === 'rewards' && req.body.action === 'redeem') {
     const item = await RedemptionCatalog.findOne({ _id: req.body.catalogId, isActive: true })
@@ -517,7 +703,7 @@ app.patch('/api/workspace/performance/:id', async (req, res) => {
   const person = await currentEmployee(req)
   const progress = Number(req.body.currentProgress)
   if (!Number.isFinite(progress) || progress < 0 || progress > 100) return res.status(400).json({ error: 'Progress must be between 0 and 100.' })
-  const goal = await Goal.findOneAndUpdate({ _id: req.params.id, employee: person?._id }, { $set: { currentProgress: progress } }, { new: true })
+  const goal = await Goal.findOneAndUpdate({ _id: req.params.id, employee: person?._id, managerApprovalStatus: 'APPROVED' }, { $set: { currentProgress: progress } }, { new: true })
   if (!goal) return res.status(404).json({ error: 'Goal not found.' })
   res.json(goal)
 })

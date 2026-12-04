@@ -39,6 +39,7 @@ Employee.schema.index({ ancestors: 1 })
 
 export const Policy = model('Policy', new Schema({
   title: { type: String, required: true }, version: { type: String, required: true }, documentUrl: String,
+  fileName: String, mimeType: String, fileContent: { type: Buffer, select: false },
   isMandatory: { type: Boolean, default: true, index: true }, isActive: { type: Boolean, default: true, index: true }, effectiveDate: Date,
   audience: [{ type: String, enum: ['EMPLOYEE', 'MANAGER', 'HR_ADMIN'] }]
 }, { timestamps }))
