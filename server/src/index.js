@@ -187,7 +187,8 @@ app.post('/api/notifications/read-all', async (req, res) => {
 
 app.get('/api/documents/:id/download', async (req, res) => {
   const person = await currentEmployee(req)
-  const filter = req.authUser.role === 'HR_ADMIN' ? { _id: req.params.id } : { _id: req.params.id, employee: person?._id }
+  const managerIds = req.authUser.role === 'MANAGER' ? await managedEmployeeIds(req.authUser) : null
+  const filter = req.authUser.role === 'HR_ADMIN' ? { _id: req.params.id } : managerIds ? { _id: req.params.id, employee: { $in: managerIds } } : { _id: req.params.id, employee: person?._id }
   const item = await DocumentRecord.findOne(filter).select('+fileContent')
   if (!item?.fileContent) return res.status(404).json({ error: 'Uploaded file not found.' })
   res.type(item.mimeType || 'application/octet-stream')
@@ -350,10 +351,11 @@ app.get('/api/policies/:id/download', async (req, res) => {
   res.send(policy.fileContent)
 })
 
-// HR-only workforce views expose employee records and activity across the company.
+// Workforce views are organization-wide for HR and restricted to reporting employees for managers.
 app.get('/api/admin/employees', async (req, res) => {
-  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
-  const people = await Employee.find().sort({ firstName: 1, lastName: 1 }).lean()
+  if (!['HR_ADMIN', 'MANAGER'].includes(req.authUser.role)) return res.status(403).json({ error: 'HR administrator or manager access is required.' })
+  const teamIds = req.authUser.role === 'MANAGER' ? await managedEmployeeIds(req.authUser) : null
+  const people = await Employee.find(teamIds ? { _id: { $in: teamIds } } : {}).sort({ firstName: 1, lastName: 1 }).lean()
   const userIds = people.map(person => person.user)
   const users = await User.find({ _id: { $in: userIds } }).select('email role status lastLoginAt').lean()
   const userById = new Map(users.map(user => [String(user._id), user]))
@@ -377,20 +379,25 @@ app.get('/api/admin/employees', async (req, res) => {
 })
 
 app.get('/api/admin/employees/search', async (req, res) => {
-  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  if (!['HR_ADMIN', 'MANAGER'].includes(req.authUser.role)) return res.status(403).json({ error: 'HR administrator or manager access is required.' })
   const search = String(req.query.q || '').trim()
   if (search.length < 2) return res.json([])
   const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const matcher = new RegExp(escaped, 'i')
-  const people = await Employee.find({ $or: [{ firstName: matcher }, { lastName: matcher }, { email: matcher }, { employeeCode: matcher }, { department: matcher }] })
+  const employeeIds = req.authUser.role === 'MANAGER' ? await managedEmployeeIds(req.authUser) : null
+  const people = await Employee.find({ ...(employeeIds ? { _id: { $in: employeeIds } } : {}), $or: [{ firstName: matcher }, { lastName: matcher }, { email: matcher }, { employeeCode: matcher }, { department: matcher }] })
     .sort({ firstName: 1, lastName: 1 }).limit(15).select('firstName lastName email employeeCode designation department branch lifecycleStatus').lean()
   res.json(people)
 })
 
 app.get('/api/admin/employees/:id/activity', async (req, res) => {
-  if (req.authUser.role !== 'HR_ADMIN') return res.status(403).json({ error: 'HR administrator access is required.' })
+  if (!['HR_ADMIN', 'MANAGER'].includes(req.authUser.role)) return res.status(403).json({ error: 'HR administrator or manager access is required.' })
   const person = await Employee.findById(req.params.id).lean()
   if (!person) return res.status(404).json({ error: 'Employee not found.' })
+  if (req.authUser.role === 'MANAGER') {
+    const employeeIds = await managedEmployeeIds(req.authUser)
+    if (!employeeIds.some(id => String(id) === String(person._id))) return res.status(404).json({ error: 'Employee not found in your reporting team.' })
+  }
   const [leaveBalances, leaveRequests, attendance, documents, travelRequests, expenses, goals, policies, participations, wallet, donations, recognitions, auditEntries, user] = await Promise.all([
     LeaveBalance.find({ employee: person._id, fiscalYear: new Date().getFullYear() }).lean(),
     LeaveRequest.find({ employee: person._id }).sort({ createdAt: -1 }).limit(100).lean(),
